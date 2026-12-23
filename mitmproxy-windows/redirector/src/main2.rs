@@ -211,7 +211,19 @@ async fn main() -> Result<()> {
                         }
                     },
                     None => {
-                        if address.outbound() {
+                        // Sockets that were already open when the intercept spec was last changed don't
+                        // necessarily emit another socket event. For example, the Windows DNS client reuses
+                        // its UDP sockets, so waiting for an event would stall name resolution.
+                        let is_udp = packet.protocol() == TransportProtocol::Udp;
+                        let known_socket = if address.outbound() && is_udp {
+                            active_listeners.get(packet.src(), packet.protocol())
+                        } else if !address.outbound() {
+                            active_listeners.get(packet.dst(), packet.protocol())
+                        } else {
+                            None
+                        };
+
+                        if address.outbound() && known_socket.is_none() {
                             // We expect a corresponding socket event soon.
                             debug!("Adding unknown packet: {}", packet.connection_id());
                             connections.insert(
@@ -222,11 +234,9 @@ async fn main() -> Result<()> {
                             // For incoming packets, there won't be a socket event if we capture
                             // before it reaches the socket, so we need to make a decision now.
                             let action = {
-                                if let Some(proc_info) =
-                                    active_listeners.get(packet.dst(), packet.protocol())
-                                {
+                                if let Some(proc_info) = known_socket {
                                     debug!(
-                                        "Inbound packet for known application: {:?} ({})",
+                                        "Packet for known application: {:?} ({})",
                                         &proc_info.process_name, &proc_info.pid
                                     );
                                     if state.should_intercept(proc_info) {
