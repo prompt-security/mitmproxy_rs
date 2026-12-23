@@ -1,11 +1,13 @@
 use std::iter;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, anyhow};
-use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+use anyhow::{Context, Result, anyhow};
+use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, timeout};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::PCWSTR;
@@ -13,19 +15,38 @@ use windows::core::w;
 
 use crate::intercept_conf::InterceptConf;
 use crate::messages::{TransportCommand, TransportEvent};
-use crate::network::add_network_layer;
-use crate::packet_sources::{IPC_BUF_SIZE, PacketSourceConf, PacketSourceTask, forward_packets};
+use crate::packet_sources::redirected::{ProxySockets, RedirectorState, serve_redirected};
+use crate::packet_sources::{IPC_BUF_SIZE, PacketSourceConf, PacketSourceTask};
 use crate::shutdown;
 
-// Try to spawn the redirector process (with elevated privileges)
-// Failure is ignored here, but it will be detected and handled later when trying to connect to the pipe
-fn start_redirector(executable_path: &[u16], pipe_name: &[u16]) {
-    unsafe {
+const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// A redirector that has been running for this long is considered to have worked,
+/// so the next failure starts over with the shortest delay.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// How long a started redirector may take to connect. This does not include the UAC prompt.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Spawn the redirector process (with elevated privileges).
+fn start_redirector(executable_path: &Path, args: &str) -> Result<()> {
+    log::debug!("Starting redirector: {} {args}", executable_path.display());
+
+    let executable_path = executable_path
+        .as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect::<Vec<u16>>();
+    let args = args
+        .encode_utf16()
+        .chain(iter::once(0))
+        .collect::<Vec<u16>>();
+
+    let result = unsafe {
         ShellExecuteW(
             None,
             w!("runas"),
             PCWSTR::from_raw(executable_path.as_ptr()),
-            PCWSTR::from_raw(pipe_name.as_ptr()),
+            PCWSTR::from_raw(args.as_ptr()),
             None,
             if cfg!(debug_assertions) {
                 SW_SHOWNORMAL
@@ -34,6 +55,13 @@ fn start_redirector(executable_path: &[u16], pipe_name: &[u16]) {
             },
         )
     };
+    if result.0 as u32 <= 32 {
+        let err = windows::core::Error::from_thread();
+        return Err(anyhow!(
+            "failed to start the interception process as administrator: {err}"
+        ));
+    }
+    Ok(())
 }
 
 pub struct WindowsConf {
@@ -59,28 +87,12 @@ impl PacketSourceConf for WindowsConf {
             r"\\.\pipe\mitmproxy-transparent-proxy-{}",
             std::process::id()
         );
-
-        let pipe_name_str = pipe_name.clone();
-
-        let pipe_name = pipe_name
-            .encode_utf16()
-            .chain(iter::once(0))
-            .collect::<Vec<u16>>();
-
-        let executable_path = self
-            .executable_path
-            .as_os_str()
-            .encode_wide()
-            .chain(iter::once(0))
-            .collect::<Vec<u16>>();
-
         let (conf_tx, conf_rx) = unbounded_channel();
 
         Ok((
             WindowsTask {
-                executable_path,
+                executable_path: self.executable_path,
                 pipe_name,
-                pipe_name_str,
                 transport_events_tx,
                 transport_commands_rx,
                 conf_rx,
@@ -93,9 +105,8 @@ impl PacketSourceConf for WindowsConf {
 }
 
 pub struct WindowsTask {
-    executable_path: Vec<u16>,
-    pipe_name: Vec<u16>,
-    pipe_name_str: String,
+    executable_path: PathBuf,
+    pipe_name: String,
     transport_events_tx: Sender<TransportEvent>,
     transport_commands_rx: UnboundedReceiver<TransportCommand>,
     conf_rx: UnboundedReceiver<InterceptConf>,
@@ -103,145 +114,90 @@ pub struct WindowsTask {
     max_reconnect_attempts: Option<u32>,
 }
 
+impl WindowsTask {
+    /// Start a redirector and wait for it to connect.
+    async fn connect(&self) -> Result<(ProxySockets, NamedPipeServer)> {
+        // The pipe must exist before the redirector looks for it.
+        let ipc_server = ServerOptions::new()
+            .pipe_mode(PipeMode::Message)
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .in_buffer_size(IPC_BUF_SIZE as u32)
+            .out_buffer_size(IPC_BUF_SIZE as u32)
+            .reject_remote_clients(true)
+            .create(&self.pipe_name)
+            .context("failed to create named pipe")?;
+        let sockets = ProxySockets::bind().await?;
+
+        let args = format!("{} {}", self.pipe_name, sockets.ports());
+        start_redirector(&self.executable_path, &args)?;
+
+        log::debug!("Waiting for IPC connection...");
+        timeout(CONNECT_TIMEOUT, ipc_server.connect())
+            .await
+            .context("the redirector did not connect")?
+            .context("failed to connect to named pipe")?;
+        log::info!("Connected to Windows redirector");
+        Ok((sockets, ipc_server))
+    }
+}
+
 impl PacketSourceTask for WindowsTask {
     async fn run(mut self) -> Result<()> {
-        use std::time::Duration;
-
-        // Create network layer once, before the reconnection loop
-        let (task_handle, tx, rx) = add_network_layer(
-            self.transport_events_tx,
-            self.transport_commands_rx,
-            self.shutdown.clone(),
-        );
-        let mut network_layer = crate::packet_sources::NetworkLayer {
-            task_handle,
-            tx,
-            rx,
-        };
-
-        let mut delay = Duration::from_secs(1);
+        let mut state = RedirectorState::new();
+        let mut shutdown = self.shutdown.clone();
+        let mut delay = MIN_RECONNECT_DELAY;
         let mut attempts = 0u32;
-        let mut current_conf = InterceptConf::disabled();
 
         loop {
-            if self.shutdown.is_shutting_down() {
-                log::info!("Windows redirector shutting down");
-                break;
-            }
-
-            // Spawn the redirector process
-            log::debug!(
-                "Starting redirector: {} {}",
-                String::from_utf16_lossy(&self.executable_path).trim_end_matches('\0'),
-                String::from_utf16_lossy(&self.pipe_name).trim_end_matches('\0')
-            );
-
-            start_redirector(&self.executable_path, &self.pipe_name);
-
-            // Create the named pipe for this connection
-            let ipc_server = match ServerOptions::new()
-                .pipe_mode(PipeMode::Message)
-                .first_pipe_instance(attempts == 0)
-                .max_instances(1)
-                .in_buffer_size(IPC_BUF_SIZE as u32)
-                .out_buffer_size(IPC_BUF_SIZE as u32)
-                .reject_remote_clients(true)
-                .create(&self.pipe_name_str)
-            {
-                Ok(server) => server,
-                Err(e) => {
-                    log::warn!("Failed to create named pipe: {}", e);
-
-                    if let Some(max) = self.max_reconnect_attempts {
-                        attempts += 1;
-                        if attempts > max {
-                            return Err(anyhow!(
-                                "Failed to reconnect to Windows redirector after {} attempts",
-                                max
-                            ));
-                        }
-                    }
-
-                    log::info!(
-                        "Attempting to reconnect (attempt {}, waiting {}s)...",
-                        attempts + 1,
-                        delay.as_secs()
-                    );
-
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                    continue;
-                }
+            let connected = tokio::select! {
+                _ = shutdown.recv() => break,
+                r = self.connect() => r,
             };
-
-            log::debug!("Waiting for IPC connection...");
-            match ipc_server.connect().await {
-                Ok(_) => {
-                    log::info!("Connected to Windows redirector");
-                }
-                Err(e) => {
-                    log::warn!("Failed to connect to named pipe: {}", e);
-
-                    if let Some(max) = self.max_reconnect_attempts {
-                        attempts += 1;
-                        if attempts > max {
-                            return Err(anyhow!(
-                                "Failed to reconnect to Windows redirector after {} attempts",
-                                max
-                            ));
-                        }
+            let err = match connected {
+                Ok((sockets, ipc_server)) => {
+                    let since = Instant::now();
+                    let result = serve_redirected(
+                        sockets,
+                        ipc_server,
+                        &mut state,
+                        &self.transport_events_tx,
+                        &mut self.transport_commands_rx,
+                        &mut self.conf_rx,
+                        &self.shutdown,
+                    )
+                    .await;
+                    if since.elapsed() >= STABLE_AFTER {
+                        delay = MIN_RECONNECT_DELAY;
+                        attempts = 0;
                     }
-
-                    log::info!(
-                        "Attempting to reconnect (attempt {}, waiting {}s)...",
-                        attempts + 1,
-                        delay.as_secs()
-                    );
-
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                    continue;
+                    match result {
+                        Ok(()) => break,
+                        Err(e) => e,
+                    }
                 }
-            }
+                Err(e) => e,
+            };
+            log::warn!("Redirector connection failed: {err:#}");
 
-            // Forward packets until disconnection. May update current_conf if new config arrives on conf_rx.
-            match forward_packets(
-                ipc_server,
-                &mut network_layer,
-                &mut self.conf_rx,
-                &mut current_conf,
-            )
-            .await
+            attempts = attempts.saturating_add(1);
+            if let Some(max) = self.max_reconnect_attempts
+                && attempts > max
             {
-                Ok(_) => {
-                    log::info!("Windows redirector exited normally");
-                    break;
-                }
-                Err(e) => {
-                    log::warn!("Redirector connection failed: {}", e);
-
-                    if let Some(max) = self.max_reconnect_attempts {
-                        attempts += 1;
-                        if attempts > max {
-                            return Err(anyhow!(
-                                "Failed to reconnect to Windows redirector after {} attempts",
-                                max
-                            ));
-                        }
-                    }
-
-                    log::info!(
-                        "Attempting to reconnect (attempt {}, waiting {}s)...",
-                        attempts + 1,
-                        delay.as_secs()
-                    );
-
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                }
+                return Err(err.context(format!(
+                    "Failed to reconnect to Windows redirector after {max} attempts"
+                )));
             }
+            log::info!(
+                "Attempting to reconnect (attempt {attempts}, waiting {}s)...",
+                delay.as_secs()
+            );
+            tokio::select! {
+                _ = shutdown.recv() => break,
+                _ = tokio::time::sleep(delay) => {},
+            }
+            delay = (delay * 2).min(MAX_RECONNECT_DELAY);
         }
-
         Ok(())
     }
 }

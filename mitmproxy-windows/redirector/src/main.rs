@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod nat;
+
 #[cfg(windows)]
 include!("main2.rs");
 

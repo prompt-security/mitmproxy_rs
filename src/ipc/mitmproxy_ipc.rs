@@ -5,7 +5,7 @@
 // See .github/workflows/autofix.yml for how to update the respective files,
 // or file a PR and let CI handle it.
 
-/// Packet with associated tunnel info (Windows pipe to mitmproxy)
+/// Packet with associated tunnel info (Linux redirector to mitmproxy)
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PacketWithMeta {
     #[prost(bytes = "bytes", tag = "1")]
@@ -20,7 +20,56 @@ pub struct TunnelInfo {
     #[prost(string, optional, tag = "2")]
     pub process_name: ::core::option::Option<::prost::alloc::string::String>,
 }
-/// Packet or intercept spec (Windows pipe to redirector)
+/// New redirected connection (Windows pipe to mitmproxy)
+/// The connection itself arrives at one of mitmproxy's loopback sockets.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RedirectedConnection {
+    #[prost(enumeration = "redirected_connection::Protocol", tag = "1")]
+    pub protocol: i32,
+    /// The source address seen by mitmproxy's socket.
+    #[prost(message, optional, tag = "2")]
+    pub nat_address: ::core::option::Option<Address>,
+    /// The original addresses.
+    #[prost(message, optional, tag = "3")]
+    pub client_address: ::core::option::Option<Address>,
+    #[prost(message, optional, tag = "4")]
+    pub server_address: ::core::option::Option<Address>,
+    #[prost(message, optional, tag = "5")]
+    pub tunnel_info: ::core::option::Option<TunnelInfo>,
+}
+/// Nested message and enum types in `RedirectedConnection`.
+pub mod redirected_connection {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Protocol {
+        Unspecified = 0,
+        Tcp = 1,
+        Udp = 2,
+    }
+    impl Protocol {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "UNSPECIFIED",
+                Self::Tcp => "TCP",
+                Self::Udp => "UDP",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "UNSPECIFIED" => Some(Self::Unspecified),
+                "TCP" => Some(Self::Tcp),
+                "UDP" => Some(Self::Udp),
+                _ => None,
+            }
+        }
+    }
+}
+/// Packet (Linux only) or intercept spec (Windows pipe/Linux socket to redirector)
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FromProxy {
     #[prost(oneof = "from_proxy::Message", tags = "1, 2")]

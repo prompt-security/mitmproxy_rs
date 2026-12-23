@@ -1,5 +1,9 @@
 ## Unreleased: mitmproxy_rs next
 
+- Windows: Local redirect mode now uses the Windows TCP/IP stack instead of a userspace TCP stack.
+- Windows: Local redirect mode only intercepts port 443 (TCP and UDP).
+- Local redirect mode starts a new redirector if the current one exits, see `max_reconnect_attempts`.
+
 
 ## 14 November 2026: mitmproxy_rs 0.12.16
 

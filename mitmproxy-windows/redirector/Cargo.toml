@@ -24,6 +24,11 @@ env_logger = "0.11.10"
 prost = "0.14.3"
 internet-packet = { version = "0.2.2", features = ["checksums"] }
 
+# The address translation is platform-independent and tested everywhere.
+[dev-dependencies]
+mitmproxy = { path = "../../" }
+internet-packet = { version = "0.2.2", features = ["checksums"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 hex = "0.4.3"
 

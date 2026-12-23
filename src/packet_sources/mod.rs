@@ -7,7 +7,9 @@ use crate::{MAX_PACKET_SIZE, ipc, shutdown};
 use anyhow::{Context, Result, anyhow};
 use prost::Message;
 use prost::bytes::Bytes;
+use std::fmt;
 use std::future::Future;
+use std::str::FromStr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver};
@@ -17,6 +19,8 @@ use tokio::task::JoinHandle;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(windows, test))]
+mod redirected;
 #[cfg(target_os = "linux")]
 pub mod tun;
 pub mod udp;
@@ -48,6 +52,49 @@ pub struct NetworkLayer {
     pub task_handle: JoinHandle<Result<()>>,
     pub tx: Sender<NetworkEvent>,
     pub rx: Receiver<NetworkCommand>,
+}
+
+/// Ports of the loopback sockets to which the Windows redirector delivers intercepted connections.
+/// A port is 0 if there is no such socket. Passed to the redirector on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyPorts {
+    pub tcp4: u16,
+    pub tcp6: u16,
+    pub udp4: u16,
+    pub udp6: u16,
+}
+
+impl fmt::Display for ProxyPorts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            tcp4,
+            tcp6,
+            udp4,
+            udp6,
+        } = self;
+        write!(f, "{tcp4},{tcp6},{udp4},{udp6}")
+    }
+}
+
+impl FromStr for ProxyPorts {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let ports = s
+            .split(',')
+            .map(u16::from_str)
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("invalid proxy ports: {s}"))?;
+        let [tcp4, tcp6, udp4, udp6] = ports[..] else {
+            return Err(anyhow!("expected four proxy ports: {s}"));
+        };
+        Ok(Self {
+            tcp4,
+            tcp6,
+            udp4,
+            udp6,
+        })
+    }
 }
 
 /// Feed packets from a socket into smol, and the other way around.
@@ -122,7 +169,7 @@ async fn forward_packets<T: AsyncRead + AsyncWrite + Unpin>(
 
                 // debug!("Receiving packet: {:?}", &packet);
 
-                // WinDivert packets do not have correct IP checksums yet, we need fix that here
+                // Captured packets may not have correct IP checksums yet, we need fix that here
                 // otherwise smoltcp will be unhappy with us.
                 packet.fill_ip_checksum();
 

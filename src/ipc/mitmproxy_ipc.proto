@@ -7,7 +7,7 @@ package mitmproxy_ipc;
 // See .github/workflows/autofix.yml for how to update the respective files,
 // or file a PR and let CI handle it.
 
-// Packet with associated tunnel info (Windows pipe to mitmproxy)
+// Packet with associated tunnel info (Linux redirector to mitmproxy)
 message PacketWithMeta {
   bytes data = 1;
   TunnelInfo tunnel_info = 2;
@@ -17,7 +17,24 @@ message TunnelInfo {
   optional string process_name = 2;
 }
 
-// Packet or intercept spec (Windows pipe to redirector)
+// New redirected connection (Windows pipe to mitmproxy)
+// The connection itself arrives at one of mitmproxy's loopback sockets.
+message RedirectedConnection {
+  enum Protocol {
+    UNSPECIFIED = 0;
+    TCP = 1;
+    UDP = 2;
+  }
+  Protocol protocol = 1;
+  // The source address seen by mitmproxy's socket.
+  Address nat_address = 2;
+  // The original addresses.
+  Address client_address = 3;
+  Address server_address = 4;
+  TunnelInfo tunnel_info = 5;
+}
+
+// Packet (Linux only) or intercept spec (Windows pipe/Linux socket to redirector)
 message FromProxy {
   oneof message {
     Packet packet = 1;

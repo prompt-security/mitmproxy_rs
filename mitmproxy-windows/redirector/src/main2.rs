@@ -1,7 +1,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use anyhow::{anyhow, Context, Result};
@@ -11,7 +11,8 @@ use lru_time_cache::LruCache;
 use mitmproxy::intercept_conf::{InterceptConf, ProcessInfo};
 use mitmproxy::ipc;
 use mitmproxy::ipc::FromProxy;
-use mitmproxy::packet_sources::IPC_BUF_SIZE;
+use mitmproxy::ipc::redirected_connection::Protocol;
+use mitmproxy::packet_sources::{IPC_BUF_SIZE, ProxyPorts};
 use mitmproxy::windows::network::network_table;
 use mitmproxy::processes::get_process_name;
 use mitmproxy::MAX_PACKET_SIZE;
@@ -24,9 +25,18 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use windivert::address::WinDivertAddress;
 use windivert::prelude::*;
 
+use nat::Nat;
+
+/// How many packets to receive from or send to WinDivert at once.
+/// WinDivert does not wait for a batch to fill up, so this does not add latency.
+const BATCH_SIZE: usize = 64;
+
 #[derive(Debug)]
 enum Event {
+    /// A packet between a local application and the network.
     NetworkPacket(WinDivertAddress<NetworkLayer>, Vec<u8>),
+    /// A packet sent by one of mitmproxy's loopback sockets.
+    ProxyPacket(WinDivertAddress<NetworkLayer>, Vec<u8>),
     SocketInfo(WinDivertAddress<SocketLayer>),
     Ipc(ipc::from_proxy::Message),
 }
@@ -95,7 +105,8 @@ async fn main() -> Result<()> {
     let pipe_name = args
         .get(1)
         .map(|x| x.as_str())
-        .unwrap_or(r"\\.\pipe\mitmproxy-transparent-proxy");
+        .context("Usage: windows-redirector.exe <pipe name> <proxy ports>")?;
+    let proxy_ports: ProxyPorts = args.get(2).context("Missing proxy ports.")?.parse()?;
 
     let ipc_client = ClientOptions::new()
         .pipe_mode(PipeMode::Message)
@@ -103,7 +114,7 @@ async fn main() -> Result<()> {
         .context("Cannot open pipe")?;
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Event>();
-    let (mut ipc_tx, ipc_rx) = mpsc::unbounded_channel::<ipc::PacketWithMeta>();
+    let (mut ipc_tx, ipc_rx) = mpsc::unbounded_channel::<ipc::RedirectedConnection>();
 
     // We currently rely on handles being automatically closed when the program exits.
     // only needed for forward mode
@@ -119,12 +130,17 @@ async fn main() -> Result<()> {
     // Only port 443 (HTTPS and QUIC), TCP and UDP: other ports, plain HTTP included, go out untouched.
     let wd_net_filter = "!loopback && ((ip && remoteAddr < 224.0.0.0) || (ipv6 && remoteAddr < ff00::)) && remotePort == 443 && (tcp || udp)";
     let network_handle = WinDivert::network(wd_net_filter, 1040, WinDivertFlags::new())?;
+    // Handles only see injected packets if their priority is lower than that of the injecting
+    // handle, so nothing we inject comes back to us.
+    let proxy_handle = WinDivert::network(proxy_filter(&proxy_ports), 1040, WinDivertFlags::new())?;
     let inject_handle = WinDivert::network("false", 1039, WinDivertFlags::new().set_send_only())?;
 
     let tx_clone = event_tx.clone();
     thread::spawn(move || relay_socket_events(socket_handle, tx_clone));
     let tx_clone = event_tx.clone();
-    thread::spawn(move || relay_network_events(network_handle, tx_clone));
+    thread::spawn(move || relay_network_events(network_handle, tx_clone, Event::NetworkPacket));
+    let tx_clone = event_tx.clone();
+    thread::spawn(move || relay_network_events(proxy_handle, tx_clone, Event::ProxyPacket));
 
     let mut state = InterceptConf::disabled();
     event_tx.send(Event::Ipc(ipc::from_proxy::Message::InterceptConf(state.clone().into())))?;
@@ -140,9 +156,18 @@ async fn main() -> Result<()> {
         Duration::from_secs(60 * 10),
     );
     let mut active_listeners = ActiveListeners::new();
+    let mut nat = Nat::new(proxy_ports, Instant::now());
+    let mut injector = Injector::new(inject_handle);
 
     loop {
-        let result = event_rx.recv().await.unwrap();
+        let result = match event_rx.try_recv() {
+            Ok(event) => event,
+            Err(_) => {
+                // Nothing left to do for now, so don't hold back any packets.
+                injector.flush();
+                event_rx.recv().await.unwrap()
+            }
+        };
         match result {
             Event::NetworkPacket(address, data) => {
                 // We received a network packet and now need to figure out what to do with it.
@@ -169,7 +194,7 @@ async fn main() -> Result<()> {
                     debug!(
                         "skipping multicast={is_multicast} loopback={is_loopback_only}"
                     );
-                    inject_handle.send(&WinDivertPacket {
+                    injector.handle.send(&WinDivertPacket {
                         address,
                         data: packet.inner().into(),
                     })?;
@@ -179,7 +204,7 @@ async fn main() -> Result<()> {
                 match connections.get_mut(&packet.connection_id()) {
                     Some(state) => match state {
                         ConnectionState::Known(s) => {
-                            process_packet(address, packet, s, &inject_handle, &mut ipc_tx).await?;
+                            process_packet(address, packet, s, &mut injector, &mut nat, &mut ipc_tx)?;
                         }
                         ConnectionState::Unknown(packets) => {
                             packets.push((address, packet));
@@ -219,12 +244,18 @@ async fn main() -> Result<()> {
                                 &action,
                                 &address.event(),
                                 &mut connections,
-                                &inject_handle,
+                                &mut injector,
+                                &mut nat,
                                 &mut ipc_tx,
-                            )
-                            .await?;
-                            process_packet(address, packet, &action, &inject_handle, &mut ipc_tx)
-                                .await?;
+                            )?;
+                            process_packet(
+                                address,
+                                packet,
+                                &action,
+                                &mut injector,
+                                &mut nat,
+                                &mut ipc_tx,
+                            )?;
                         }
                     }
                 }
@@ -290,10 +321,10 @@ async fn main() -> Result<()> {
                             &action,
                             &address.event(),
                             &mut connections,
-                            &inject_handle,
+                            &mut injector,
+                            &mut nat,
                             &mut ipc_tx,
-                        )
-                        .await?;
+                        )?;
                     }
                     WinDivertEvent::SocketListen => {
                         let pid = address.process_id();
@@ -322,37 +353,32 @@ async fn main() -> Result<()> {
                     _ => {}
                 }
             }
-            Event::Ipc(ipc::from_proxy::Message::Packet(ipc::Packet { data: buf })) => {
-                let mut address = unsafe { WinDivertAddress::<NetworkLayer>::new() };
-                // if outbound is false, incoming connections are not re-injected into the right iface.
-                address.set_outbound(true);
-                address.set_ip_checksum(false);
-                address.set_tcp_checksum(false);
-                address.set_udp_checksum(false);
-
-                // TODO: Use Bytes everywhere to avoid allocation.
-                let packet = match InternetPacket::try_from(buf.to_vec()) {
+            Event::ProxyPacket(address, data) => {
+                let mut packet = match InternetPacket::try_from(data) {
                     Ok(p) => p,
                     Err(e) => {
-                        info!("Error parsing packet: {e:?}");
+                        debug!("Error parsing packet from proxy: {e:?}");
                         continue;
                     }
                 };
-
-                info!(
-                    "Injecting: {} {} with outbound={} loopback={}",
-                    packet.connection_id(),
-                    packet.tcp_flag_str(),
-                    address.outbound(),
-                    address.loopback()
-                );
-
-                let packet = WinDivertPacket::<NetworkLayer> {
-                    address,
-                    data: packet.inner().into(),
-                };
-
-                inject_handle.send(&packet)?;
+                if nat.redirect_to_client(&mut packet, Instant::now()) {
+                    debug!(
+                        "Injecting: {} {} {}",
+                        packet.connection_id(),
+                        packet.tcp_flag_str(),
+                        packet.payload().len()
+                    );
+                    injector.queue(packet);
+                } else {
+                    // Someone else is talking to mitmproxy's sockets, which is none of our business.
+                    injector.handle.send(&WinDivertPacket::<NetworkLayer> {
+                        address,
+                        data: packet.inner().into(),
+                    })?;
+                }
+            }
+            Event::Ipc(ipc::from_proxy::Message::Packet(_)) => {
+                return Err(anyhow!("Received unexpected packet over IPC."));
             }
             Event::Ipc(ipc::from_proxy::Message::InterceptConf(conf)) => {
                 state = conf.try_into()?;
@@ -387,10 +413,10 @@ async fn main() -> Result<()> {
                             &action,
                             &WinDivertEvent::ReflectOpen,
                             &mut connections,
-                            &inject_handle,
+                            &mut injector,
+                            &mut nat,
                             &mut ipc_tx,
-                        )
-                        .await?;
+                        )?;
                     }
                 }
             }
@@ -400,7 +426,7 @@ async fn main() -> Result<()> {
 
 async fn handle_ipc(
     mut ipc: NamedPipeClient,
-    mut ipc_rx: UnboundedReceiver<ipc::PacketWithMeta>,
+    mut ipc_rx: UnboundedReceiver<ipc::RedirectedConnection>,
     tx: UnboundedSender<Event>,
 ) -> Result<()> {
     let mut buf = [0u8; IPC_BUF_SIZE];
@@ -430,9 +456,9 @@ async fn handle_ipc(
                     }
                 }
             },
-            Some(packet) = ipc_rx.recv() => {
-                packet.encode(&mut buf.as_mut_slice())?;
-                let len = packet.encoded_len();
+            Some(connection) = ipc_rx.recv() => {
+                connection.encode(&mut buf.as_mut_slice())?;
+                let len = connection.encoded_len();
 
                 ipc.write_all(&buf[..len]).await?;
             }
@@ -461,16 +487,19 @@ fn relay_socket_events(handle: WinDivert<SocketLayer>, tx: UnboundedSender<Event
 }
 
 /// Repeatedly call WinDivertRecvEx to get network packets and feed them into the channel.
-fn relay_network_events(handle: WinDivert<NetworkLayer>, tx: UnboundedSender<Event>) {
-    const MAX_PACKETS: usize = 1;
-    let mut buf = [0u8; MAX_PACKET_SIZE * MAX_PACKETS];
+fn relay_network_events(
+    handle: WinDivert<NetworkLayer>,
+    tx: UnboundedSender<Event>,
+    make_event: fn(WinDivertAddress<NetworkLayer>, Vec<u8>) -> Event,
+) {
+    let mut buf = vec![0u8; MAX_PACKET_SIZE * BATCH_SIZE];
     loop {
-        let packets = handle.recv_ex(Some(&mut buf), MAX_PACKETS);
+        let packets = handle.recv_ex(Some(&mut buf), BATCH_SIZE);
         match packets {
             Ok(packets) => {
                 for packet in packets {
                     if tx
-                        .send(Event::NetworkPacket(packet.address, packet.data.into()))
+                        .send(make_event(packet.address, packet.data.into()))
                         .is_err()
                     {
                         return; // main thread shut down.
@@ -485,13 +514,14 @@ fn relay_network_events(handle: WinDivert<NetworkLayer>, tx: UnboundedSender<Eve
     }
 }
 
-async fn insert_into_connections(
+fn insert_into_connections(
     connection_id: ConnectionId,
     action: &ConnectionAction,
     event: &WinDivertEvent,
     connections: &mut LruCache<ConnectionId, ConnectionState>,
-    inject_handle: &WinDivert<NetworkLayer>,
-    ipc_tx: &mut UnboundedSender<ipc::PacketWithMeta>,
+    injector: &mut Injector,
+    nat: &mut Nat,
+    ipc_tx: &mut UnboundedSender<ipc::RedirectedConnection>,
 ) -> Result<()> {
     debug!("Adding: {} with {:?} ({:?})", &connection_id, action, event);
     // no matter which action we do, the reverse direction is whitelisted.
@@ -504,23 +534,24 @@ async fn insert_into_connections(
 
     if let Some(ConnectionState::Unknown(packets)) = existing1 {
         for (a, p) in packets {
-            process_packet(a, p, &ConnectionAction::None, inject_handle, ipc_tx).await?;
+            process_packet(a, p, &ConnectionAction::None, injector, nat, ipc_tx)?;
         }
     }
     if let Some(ConnectionState::Unknown(packets)) = existing2 {
         for (a, p) in packets {
-            process_packet(a, p, action, inject_handle, ipc_tx).await?;
+            process_packet(a, p, action, injector, nat, ipc_tx)?;
         }
     }
     Ok(())
 }
 
-async fn process_packet(
+fn process_packet(
     address: WinDivertAddress<NetworkLayer>,
     mut packet: InternetPacket,
     action: &ConnectionAction,
-    inject_handle: &WinDivert<NetworkLayer>,
-    ipc_tx: &mut UnboundedSender<ipc::PacketWithMeta>,
+    injector: &mut Injector,
+    nat: &mut Nat,
+    ipc_tx: &mut UnboundedSender<ipc::RedirectedConnection>,
 ) -> Result<()> {
     match action {
         ConnectionAction::None => {
@@ -531,7 +562,8 @@ async fn process_packet(
                 address.outbound(),
                 address.loopback()
             );
-            inject_handle
+            injector
+                .handle
                 .send(&WinDivertPacket::<NetworkLayer> {
                     address,
                     data: packet.inner().into(),
@@ -547,24 +579,96 @@ async fn process_packet(
                 address.loopback()
             );
 
-            if !address.ip_checksum() {
-                packet.recalculate_ip_checksum();
+            let connection = packet.connection_id();
+            let redirected = match nat.redirect_to_proxy(&mut packet, Instant::now()) {
+                Ok(redirected) => redirected,
+                Err(e) => {
+                    // Fail closed: Do not let traffic bypass the proxy.
+                    warn!("Dropping packet, cannot redirect {connection}: {e:?}");
+                    return Ok(());
+                }
+            };
+            if redirected.is_new {
+                let protocol = match connection.proto {
+                    TransportProtocol::Tcp => Protocol::Tcp,
+                    TransportProtocol::Udp => Protocol::Udp,
+                };
+                ipc_tx.send(ipc::RedirectedConnection {
+                    protocol: protocol.into(),
+                    nat_address: Some(redirected.nat_addr.into()),
+                    client_address: Some(connection.src.into()),
+                    server_address: Some(connection.dst.into()),
+                    tunnel_info: Some(ipc::TunnelInfo {
+                        pid: Some(*pid),
+                        process_name: process_name.clone(),
+                    }),
+                })?;
             }
-            if !address.tcp_checksum() {
-                packet.recalculate_tcp_checksum();
-            }
-            if !address.udp_checksum() {
-                packet.recalculate_udp_checksum();
-            }
-
-            ipc_tx.send(ipc::PacketWithMeta {
-                data: packet.inner().into(),
-                tunnel_info: Some(ipc::TunnelInfo {
-                    pid: Some(*pid),
-                    process_name: process_name.clone(),
-                }),
-            })?;
+            injector.queue(packet);
         }
     }
     Ok(())
+}
+
+/// Hands packets with rewritten addresses to the Windows TCP/IP stack, in batches to save system calls.
+struct Injector {
+    handle: WinDivert<NetworkLayer>,
+    queue: Vec<WinDivertPacket<'static, NetworkLayer>>,
+}
+
+impl Injector {
+    fn new(handle: WinDivert<NetworkLayer>) -> Self {
+        Self {
+            handle,
+            queue: Vec::with_capacity(BATCH_SIZE),
+        }
+    }
+
+    /// The packet is sent with the next flush at the latest.
+    fn queue(&mut self, packet: InternetPacket) {
+        let mut address = unsafe { WinDivertAddress::<NetworkLayer>::new() };
+        // if outbound is false, incoming connections are not re-injected into the right iface.
+        address.set_outbound(true);
+        address.set_ip_checksum(true);
+        address.set_tcp_checksum(true);
+        address.set_udp_checksum(true);
+        self.queue.push(WinDivertPacket::<NetworkLayer> {
+            address,
+            data: packet.inner().into(),
+        });
+        if self.queue.len() >= BATCH_SIZE {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if let Err(e) = self.handle.send_ex(&self.queue) {
+            // Not fatal, this is the same as packets lost on the network.
+            warn!("Failed to inject packets: {e}");
+        }
+        self.queue.clear();
+    }
+}
+
+/// Matches everything sent by mitmproxy's loopback sockets.
+fn proxy_filter(ports: &ProxyPorts) -> String {
+    let src_port = |proto: &str, v4: u16, v6: u16| {
+        let ports: Vec<String> = [("ip", v4), ("ipv6", v6)]
+            .into_iter()
+            .filter(|(_, port)| *port != 0)
+            .map(|(ip, port)| format!("({ip} && {proto}.SrcPort == {port})"))
+            .collect();
+        match ports.is_empty() {
+            true => "false".to_string(),
+            false => ports.join(" || "),
+        }
+    };
+    format!(
+        "loopback && ({} || {})",
+        src_port("tcp", ports.tcp4, ports.tcp6),
+        src_port("udp", ports.udp4, ports.udp6)
+    )
 }
